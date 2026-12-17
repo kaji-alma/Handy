@@ -1384,3 +1384,5 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
     }
 }
+
+// kaji fork: rule-based Japanese post-processing
