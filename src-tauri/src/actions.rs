@@ -172,6 +172,96 @@ fn is_blank_transcription(transcription: &str) -> bool {
     transcription.trim().is_empty()
 }
 
+/// Rule-based Japanese cleanup used instead of an LLM post-processor.
+/// Instant, on-device, and predictable: filler removal, spoken punctuation,
+/// proper-noun spelling, and sentence-final punctuation.
+fn apply_japanese_rules(text: &str) -> String {
+    let mut result = text.trim().to_string();
+
+    // Spoken punctuation commands.
+    for (spoken, symbol) in [
+        ("かいぎょう", "\n"),
+        ("はてな", "？"),
+        ("まる", "。"),
+        ("てん", "、"),
+    ] {
+        result = result.replace(spoken, symbol);
+    }
+
+    // Proper nouns stay in Latin spelling instead of katakana.
+    for (katakana, latin) in [
+        ("クラウドフレア", "Cloudflare"),
+        ("クロード", "Claude"),
+        ("ミューズ", "Muse"),
+        ("ルーム", "LOOM"),
+        ("スタイラス", "Stylus"),
+        ("オーパス", "Opus"),
+        ("ジェミニ", "Gemini"),
+        ("チャットジーピーティー", "ChatGPT"),
+        ("カーソル", "Cursor"),
+        ("イラストレーター", "Illustrator"),
+        ("フォトショップ", "Photoshop"),
+        ("ギットハブ", "GitHub"),
+    ] {
+        result = result.replace(katakana, latin);
+    }
+
+    // Filler words at the start of the text or after punctuation.
+    for filler in [
+        "えーと、",
+        "えっと、",
+        "あのー、",
+        "そのー、",
+        "うーん、",
+        "なんか、",
+        "えーと",
+        "えっと",
+        "あのー",
+        "そのー",
+        "うーん",
+    ] {
+        if let Some(stripped) = result.strip_prefix(filler) {
+            result = stripped.trim_start().to_string();
+        }
+        result = result.replace(&format!("。{}", filler), "。");
+        result = result.replace(&format!("、{}", filler), "、");
+    }
+
+    // Sentence-initial connectors that carry no meaning.
+    for connector in ["それで、", "あと、", "で、"] {
+        if let Some(stripped) = result.strip_prefix(connector) {
+            result = stripped.to_string();
+        }
+    }
+
+    // Sentence-final punctuation: questions get ？, statements get 。.
+    let trimmed = result.trim_end();
+    let last = trimmed.chars().last();
+    let already_punctuated = matches!(
+        last,
+        Some('。' | '？' | '！' | '?' | '!' | '」' | '）' | ')' | '\n')
+    );
+    if !trimmed.is_empty() && !already_punctuated {
+        let question_endings = [
+            "ですか",
+            "ますか",
+            "でしょうか",
+            "だろうか",
+            "なのかな",
+            "ですかね",
+            "かな",
+            "かね",
+            "の",
+        ];
+        let is_question = question_endings
+            .iter()
+            .any(|ending| trimmed.ends_with(ending));
+        result = format!("{}{}", trimmed, if is_question { "？" } else { "。" });
+    }
+
+    result
+}
+
 fn non_blank_post_processed_text(text: String) -> Option<String> {
     if is_blank_transcription(&text) {
         warn!(
@@ -467,23 +557,12 @@ pub(crate) async fn process_transcription_output(
     let mut post_process_failed = false;
 
     if post_process {
-        // A reply that's blank once cleaned is no better than none.
-        let outcome = match tokio::time::timeout(
-            POST_PROCESS_TIMEOUT,
-            post_process_transcription(&settings, &final_text),
-        )
-        .await
-        {
-            Ok(PostProcessOutcome::Done(text)) => non_blank_post_processed_text(text)
-                .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done),
-            Ok(outcome) => outcome,
-            Err(_) => {
-                warn!(
-                    "Post-processing timed out after {:?}; pasting the original transcription",
-                    POST_PROCESS_TIMEOUT
-                );
-                PostProcessOutcome::Failed
-            }
+        // Rule-based cleanup instead of an LLM call: instant and on-device.
+        let outcome = if is_blank_transcription(&final_text) {
+            PostProcessOutcome::Skipped
+        } else {
+            non_blank_post_processed_text(apply_japanese_rules(&final_text))
+                .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done)
         };
         match outcome {
             PostProcessOutcome::Skipped => {}
@@ -736,7 +815,7 @@ impl ShortcutAction for TranscribeAction {
         play_feedback_sound(app, SoundType::Stop);
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
-        let post_process = self.post_process;
+        let post_process = self.post_process || get_settings(app).post_process_enabled;
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
