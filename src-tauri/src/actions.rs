@@ -237,7 +237,11 @@ fn apply_japanese_rules(text: &str) -> String {
     // Sentence-final punctuation: questions get ？, statements get 。.
     // The ASR model often appends 。 itself; strip it and re-decide so
     // question endings still become ？.
-    let trimmed = result.trim_end().strip_suffix('。').unwrap_or(result.trim_end());
+    let trimmed = result
+        .trim_end()
+        .strip_suffix('。')
+        .or_else(|| result.trim_end().strip_suffix('.'))
+        .unwrap_or(result.trim_end());
     let last = trimmed.chars().last();
     let already_punctuated = matches!(
         last,
