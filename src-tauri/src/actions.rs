@@ -202,23 +202,31 @@ fn apply_japanese_rules(text: &str) -> String {
         ("イラストレーター", "Illustrator"),
         ("フォトショップ", "Photoshop"),
         ("ギットハブ", "GitHub"),
+        ("メタシャ", "Meta社"),
     ] {
         result = result.replace(katakana, latin);
     }
 
     // Filler words at the start of the text or after punctuation.
     for filler in [
+        "なんていうのかな、",
+        "なんていうのかな。",
         "えーと、",
         "えっと、",
         "あのー、",
         "そのー、",
         "うーん、",
         "なんか、",
+        "ええ、",
+        "えー、",
+        "あ、",
+        "なんていうのかな",
         "えーと",
         "えっと",
         "あのー",
         "そのー",
         "うーん",
+        "ええ",
     ] {
         if let Some(stripped) = result.strip_prefix(filler) {
             result = stripped.trim_start().to_string();
@@ -226,6 +234,16 @@ fn apply_japanese_rules(text: &str) -> String {
         result = result.replace(&format!("。{}", filler), "。");
         result = result.replace(&format!("、{}", filler), "、");
     }
+
+    // Collapse repeated punctuation the ASR inserts at pauses.
+    while result.contains("。。") {
+        result = result.replace("。。", "。");
+    }
+    while result.contains("、、") {
+        result = result.replace("、、", "、");
+    }
+    result = result.replace("。、", "。");
+    result = result.replace("、。", "。");
 
     // Sentence-initial connectors that carry no meaning.
     for connector in ["それで、", "あと、", "で、"] {
