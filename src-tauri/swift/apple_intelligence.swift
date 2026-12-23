@@ -16,6 +16,37 @@ private func duplicateCString(_ text: String) -> UnsafeMutablePointer<CChar>? {
     }
 }
 
+// A session prepared ahead of time for the next dictation. Creating a
+// session and loading the model on every call adds seconds of latency, so
+// after each response we build and prewarm the next session in the
+// background; the following dictation then starts from a warm cache.
+// The session is only reused when the instructions match exactly, and it
+// is discarded after one use so transcripts never accumulate.
+private final class PreparedSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var prompt: String?
+    private var session: AnyObject?
+
+    func take(prompt: String) -> AnyObject? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.prompt == prompt else { return nil }
+        let taken = session
+        session = nil
+        self.prompt = nil
+        return taken
+    }
+
+    func store(prompt: String, session: AnyObject) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.prompt = prompt
+        self.session = session
+    }
+}
+
+private let preparedSessionBox = PreparedSessionBox()
+
 private func truncatedText(_ text: String, limit: Int) -> String {
     guard limit > 0 else { return text }
     let words = text.split(
@@ -83,15 +114,40 @@ public func processTextWithSystemPrompt(
     Task.detached(priority: .userInitiated) {
         defer { semaphore.signal() }
         do {
-            let session = LanguageModelSession(
-                model: model,
-                instructions: swiftSystemPrompt
-            )
+            let session: LanguageModelSession
+            if let prepared = preparedSessionBox.take(prompt: swiftSystemPrompt)
+                as? LanguageModelSession
+            {
+                session = prepared
+            } else {
+                session = LanguageModelSession(
+                    model: model,
+                    instructions: swiftSystemPrompt
+                )
+            }
             // Plain-text response only. Structured output via @Generable needs
             // the FoundationModelsMacros plugin, which ships with full Xcode
             // but not with the Command Line Tools; avoiding the macro lets
             // this bridge build in a CLT-only environment.
-            let generation = try await session.respond(to: swiftUserContent)
+            // Greedy decoding at temperature 0: correction should be
+            // deterministic, and it is also the fastest sampling mode.
+            let options = GenerationOptions(
+                sampling: .greedy,
+                temperature: 0,
+                maximumResponseTokens: min(1024, max(64, swiftUserContent.count * 2))
+            )
+            let generation = try await session.respond(
+                to: swiftUserContent,
+                options: options
+            )
+            // Prepare the next session now so the following dictation does
+            // not pay model-load and prompt-cache time again.
+            let nextSession = LanguageModelSession(
+                model: model,
+                instructions: swiftSystemPrompt
+            )
+            nextSession.prewarm()
+            preparedSessionBox.store(prompt: swiftSystemPrompt, session: nextSession)
             var output = generation.content
 
             if tokenLimit > 0 {
