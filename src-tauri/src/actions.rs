@@ -207,33 +207,8 @@ fn apply_japanese_rules(text: &str) -> String {
         result = result.replace(katakana, latin);
     }
 
-    // Filler words at the start of the text or after punctuation.
-    for filler in [
-        "なんていうのかな、",
-        "なんていうのかな。",
-        "えーと、",
-        "えっと、",
-        "あのー、",
-        "そのー、",
-        "うーん、",
-        "なんか、",
-        "ええ、",
-        "えー、",
-        "あ、",
-        "なんていうのかな",
-        "えーと",
-        "えっと",
-        "あのー",
-        "そのー",
-        "うーん",
-        "ええ",
-    ] {
-        if let Some(stripped) = result.strip_prefix(filler) {
-            result = stripped.trim_start().to_string();
-        }
-        result = result.replace(&format!("。{}", filler), "。");
-        result = result.replace(&format!("、{}", filler), "、");
-    }
+    // Filler words, including mid-sentence ones ("をえっと編集したい").
+    result = remove_japanese_fillers(&result);
 
     // Collapse repeated punctuation the ASR inserts at pauses.
     while result.contains("。。") {
@@ -251,6 +226,11 @@ fn apply_japanese_rules(text: &str) -> String {
             result = stripped.to_string();
         }
     }
+
+    // Kanji numerals become Arabic numerals only with a unit that makes
+    // them a time, date, amount, or count ("十六時" -> "16時"). Idioms
+    // such as "一番" or "一緒" carry no unit and stay as they are.
+    result = convert_kanji_numbers(&result);
 
     // Sentence-final punctuation: questions get ？, statements get 。.
     // The ASR model often appends 。 itself; strip it and re-decide so
@@ -284,6 +264,258 @@ fn apply_japanese_rules(text: &str) -> String {
     }
 
     result
+}
+
+/// Removes filler words anywhere in the text, not only at the start or
+/// after punctuation. Words that can carry meaning are only removed in
+/// their filler shape: "なんか" and "まあ" need a following "、" (so
+/// "なんか変だ" and "まあまあ" survive), and "ええ、" / "あ、" are only
+/// removed at the start or after punctuation.
+fn remove_japanese_fillers(text: &str) -> String {
+    // Longest first so "なんていうのかな" wins over shorter matches.
+    const ANYWHERE: [&str; 9] = [
+        "なんていうのかな",
+        "なんていうか",
+        "えーと",
+        "えっと",
+        "あのー",
+        "そのー",
+        "うーん",
+        "えー",
+        "あー",
+    ];
+    const ANYWHERE_WITH_COMMA: [&str; 2] = ["なんか、", "まあ、"];
+    const AT_BOUNDARY: [&str; 2] = ["ええ、", "あ、"];
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        let at_boundary = out.is_empty() || out.ends_with(['。', '、', '\n']);
+        let mut consumed = 0;
+        for filler in ANYWHERE {
+            if let Some(tail) = rest.strip_prefix(filler) {
+                // Keep "えーっ" / "あーあ" / "あーん": the long vowel is
+                // part of the word there, not a hesitation.
+                if (filler == "えー" || filler == "あー")
+                    && tail.starts_with(['っ', 'あ', 'ん', 'ー'])
+                {
+                    continue;
+                }
+                consumed = filler.chars().count();
+                // Swallow one following comma the pause produced.
+                if tail.starts_with('、') {
+                    consumed += 1;
+                }
+                break;
+            }
+        }
+        if consumed == 0 {
+            for filler in ANYWHERE_WITH_COMMA {
+                if rest.starts_with(filler) {
+                    consumed = filler.chars().count();
+                    break;
+                }
+            }
+        }
+        if consumed == 0 && at_boundary {
+            for filler in AT_BOUNDARY {
+                if rest.starts_with(filler) {
+                    consumed = filler.chars().count();
+                    break;
+                }
+            }
+        }
+        if consumed > 0 {
+            i += consumed;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    // A filler at the very start can leave a leading comma behind.
+    out.trim_start_matches('、').to_string()
+}
+
+fn kanji_digit(c: char) -> Option<u64> {
+    match c {
+        '零' | '〇' => Some(0),
+        '一' => Some(1),
+        '二' => Some(2),
+        '三' => Some(3),
+        '四' => Some(4),
+        '五' => Some(5),
+        '六' => Some(6),
+        '七' => Some(7),
+        '八' => Some(8),
+        '九' => Some(9),
+        _ => None,
+    }
+}
+
+fn is_kanji_numeral(c: char) -> bool {
+    kanji_digit(c).is_some() || matches!(c, '十' | '百' | '千' | '万' | '億')
+}
+
+/// Parses one kanji-numeral segment without 万/億. Digit-by-digit runs
+/// ("二〇二六") keep every digit; place-value runs ("二千二十六") are
+/// summed. Returns the digits and, for place-value runs, the value.
+fn parse_kanji_segment(segment: &str) -> Option<(String, Option<u64>)> {
+    if segment.is_empty() {
+        return None;
+    }
+    let digitwise = segment.chars().all(|c| kanji_digit(c).is_some())
+        && (segment.chars().count() > 1 && !segment.starts_with('十'));
+    if digitwise && segment.chars().any(|c| matches!(c, '零' | '〇')) {
+        let digits: String = segment
+            .chars()
+            .map(|c| char::from_digit(kanji_digit(c).unwrap() as u32, 10).unwrap())
+            .collect();
+        return Some((digits, None));
+    }
+    let mut total: u64 = 0;
+    let mut pending: Option<u64> = None;
+    for c in segment.chars() {
+        if let Some(d) = kanji_digit(c) {
+            // Consecutive digits without a place marker ("一二三") are
+            // read digit by digit.
+            if pending.is_some() {
+                let digits: String = segment
+                    .chars()
+                    .map(|c| char::from_digit(kanji_digit(c)? as u32, 10))
+                    .collect::<Option<String>>()?;
+                return Some((digits, None));
+            }
+            pending = Some(d);
+        } else {
+            let place = match c {
+                '十' => 10,
+                '百' => 100,
+                '千' => 1000,
+                _ => return None,
+            };
+            total += pending.unwrap_or(1) * place;
+            pending = None;
+        }
+    }
+    total += pending.unwrap_or(0);
+    Some((total.to_string(), Some(total)))
+}
+
+/// Formats a kanji-numeral run. 万/億 stay in place ("一万円" -> "1万円",
+/// "三億五千万円" -> "3億5000万円"); amounts in 円 get thousands commas
+/// ("二千円" -> "2,000円").
+fn format_kanji_number(run: &str, unit: &str) -> Option<String> {
+    if !run.contains(['万', '億']) {
+        let (digits, value) = parse_kanji_segment(run)?;
+        if unit == "円" {
+            if let Some(value) = value {
+                if value >= 1000 {
+                    let raw = value.to_string();
+                    let mut grouped = String::new();
+                    for (i, c) in raw.chars().enumerate() {
+                        if i > 0 && (raw.len() - i) % 3 == 0 {
+                            grouped.push(',');
+                        }
+                        grouped.push(c);
+                    }
+                    return Some(grouped);
+                }
+            }
+        }
+        return Some(digits);
+    }
+    let mut out = String::new();
+    let mut segment = String::new();
+    for c in run.chars() {
+        if c == '万' || c == '億' {
+            if segment.is_empty() {
+                out.push('1');
+            } else {
+                out.push_str(&parse_kanji_segment(&segment)?.0);
+                segment.clear();
+            }
+            out.push(c);
+        } else {
+            segment.push(c);
+        }
+    }
+    if !segment.is_empty() {
+        out.push_str(&parse_kanji_segment(&segment)?.0);
+    }
+    Some(out)
+}
+
+/// Converts kanji numerals to Arabic numerals only when a unit follows
+/// that makes the number a time, date, amount, or count. Idioms keep
+/// their kanji: "一日", "一人" / "二人", "十分な", "一時的", "十人十色".
+fn convert_kanji_numbers(text: &str) -> String {
+    const UNITS: [&str; 23] = [
+        "パーセント",
+        "％",
+        "%",
+        "時",
+        "分",
+        "秒",
+        "年",
+        "月",
+        "日",
+        "週",
+        "円",
+        "つ",
+        "個",
+        "人",
+        "件",
+        "回",
+        "枚",
+        "本",
+        "台",
+        "階",
+        "歳",
+        "才",
+        "割",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !is_kanji_numeral(chars[i]) {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && is_kanji_numeral(chars[i]) {
+            i += 1;
+        }
+        let run: String = chars[start..i].iter().collect();
+        let rest: String = chars[i..].iter().collect();
+        let unit = UNITS.iter().find(|u| rest.starts_with(**u)).copied();
+        let converted = unit.and_then(|unit| {
+            let after = &rest[unit.len()..];
+            let idiom = (run == "一" && unit == "日")
+                || (unit == "人" && (run == "一" || run == "二"))
+                || (unit == "人" && after.starts_with("十色"))
+                || (run == "十" && unit == "分" && after.starts_with(['な', 'に', 'だ', 'の']))
+                || (run == "十" && unit == "分" && after.starts_with("です"))
+                || (run == "一" && unit == "時" && after.starts_with('的'));
+            if idiom {
+                None
+            } else {
+                format_kanji_number(&run, unit)
+            }
+        });
+        match (unit, converted) {
+            (Some(unit), Some(number)) => {
+                out.push_str(&number);
+                out.push_str(unit);
+                i += unit.chars().count();
+            }
+            _ => out.push_str(&run),
+        }
+    }
+    out
 }
 
 fn non_blank_post_processed_text(text: String) -> Option<String> {
@@ -1216,9 +1448,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
-        post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
-        strip_think_block, PostProcessOutcome,
+        apply_japanese_rules, complete_unless_cancelled, is_blank_transcription,
+        non_blank_post_processed_text, post_process_transcription, should_use_streaming_overlay,
+        strip_invisible_chars, strip_think_block, PostProcessOutcome,
     };
     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
     use std::future;
@@ -1406,6 +1638,73 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    #[test]
+    fn mid_sentence_fillers_are_removed() {
+        assert_eq!(
+            apply_japanese_rules("設定のカスタムプロンプトをえっと編集したい"),
+            "設定のカスタムプロンプトを編集したい。"
+        );
+        assert_eq!(
+            apply_japanese_rules("まだえっととかはいる"),
+            "まだとかはいる。"
+        );
+        assert_eq!(
+            apply_japanese_rules("えーと、この関数ってどう直せばいいですか"),
+            "この関数ってどう直せばいいですか？"
+        );
+        assert_eq!(
+            apply_japanese_rules("まあ、なんか、うーん、難しい"),
+            "難しい。"
+        );
+    }
+
+    #[test]
+    fn meaningful_words_survive_filler_removal() {
+        assert_eq!(apply_japanese_rules("まあまあ良い"), "まあまあ良い。");
+        assert_eq!(apply_japanese_rules("なんか変だ"), "なんか変だ。");
+        assert_eq!(
+            apply_japanese_rules("あーあ、失敗した"),
+            "あーあ、失敗した。"
+        );
+    }
+
+    #[test]
+    fn kanji_numbers_with_units_become_arabic() {
+        for (input, expected) in [
+            ("十六時に集合", "16時に集合。"),
+            ("十五分待つ", "15分待つ。"),
+            ("二千二十六年", "2026年。"),
+            ("十二月二十三日", "12月23日。"),
+            ("二千円", "2,000円。"),
+            ("三千五百円", "3,500円。"),
+            ("一万円", "1万円。"),
+            ("三つください", "3つください。"),
+            ("五個ある", "5個ある。"),
+            ("十人集まった", "10人集まった。"),
+            ("三回目", "3回目。"),
+            ("百パーセント", "100パーセント。"),
+        ] {
+            assert_eq!(apply_japanese_rules(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn kanji_idioms_stay_kanji() {
+        for input in [
+            "一番大事",
+            "一緒にやる",
+            "一度だけ",
+            "一人でやる",
+            "一日かかる",
+            "一般的な話",
+            "十人十色",
+            "十分な量",
+            "一時的な対応",
+        ] {
+            assert_eq!(apply_japanese_rules(input), format!("{input}。"), "{input}");
+        }
     }
 }
 
