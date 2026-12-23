@@ -853,32 +853,14 @@ pub(crate) async fn process_transcription_output(
     let mut post_process_failed = false;
 
     if post_process {
-        // Apple Intelligence is the one LLM this fork calls: it runs
-        // on-device, so the transcript never leaves the Mac, and it can
-        // pick kanji from context (「確認撮った」->「確認取った」), which
-        // the rules below cannot. Any other provider keeps the old
-        // rule-only cleanup, so selecting one never sends text out.
-        // The rules still run last either way, to enforce filler
-        // removal, punctuation, and proper-noun spelling; if Apple
-        // Intelligence is unavailable or fails, they run on the raw
-        // transcript instead of failing the paste.
+        // Rule-only cleanup, deliberately: Apple Intelligence
+        // post-processing was tried on 2026-12-23 and reverted because
+        // it took 3-6 seconds per dictation on this Mac and sometimes
+        // invented sentences the user never said. No LLM is called
+        // here, whatever provider is selected in settings, so the
+        // transcript never leaves the Mac and pasting stays instant.
         let outcome = if is_blank_transcription(&final_text) {
             PostProcessOutcome::Skipped
-        } else if settings.post_process_provider_id == APPLE_INTELLIGENCE_PROVIDER_ID {
-            match post_process_transcription(&settings, &final_text).await {
-                PostProcessOutcome::Done(llm_text) => {
-                    non_blank_post_processed_text(apply_japanese_rules(&llm_text))
-                        .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done)
-                }
-                PostProcessOutcome::Skipped | PostProcessOutcome::Failed => {
-                    warn!(
-                        "Apple Intelligence post-processing did not run; \
-                         falling back to rule-based cleanup"
-                    );
-                    non_blank_post_processed_text(apply_japanese_rules(&final_text))
-                        .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done)
-                }
-            }
         } else {
             non_blank_post_processed_text(apply_japanese_rules(&final_text))
                 .map_or(PostProcessOutcome::Failed, PostProcessOutcome::Done)
