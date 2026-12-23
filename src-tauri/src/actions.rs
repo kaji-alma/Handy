@@ -210,15 +210,9 @@ fn apply_japanese_rules(text: &str) -> String {
     // Filler words, including mid-sentence ones ("をえっと編集したい").
     result = remove_japanese_fillers(&result);
 
-    // Collapse repeated punctuation the ASR inserts at pauses.
-    while result.contains("。。") {
-        result = result.replace("。。", "。");
-    }
-    while result.contains("、、") {
-        result = result.replace("、、", "、");
-    }
-    result = result.replace("。、", "。");
-    result = result.replace("、。", "。");
+    // The ASR inserts "。" at pauses mid-sentence; only the final one
+    // (and one before a newline) is a sentence end. The rest become "、".
+    result = normalize_japanese_punctuation(&result);
 
     // Sentence-initial connectors that carry no meaning.
     for connector in ["それで、", "あと、", "で、"] {
@@ -264,6 +258,52 @@ fn apply_japanese_rules(text: &str) -> String {
     }
 
     result
+}
+
+/// Turns mid-sentence "。" into "、", keeping only a sentence-final
+/// "。": at the end of the text, before a newline, or before a closing
+/// bracket/quote. "？" and "！" are left alone. Runs of "、" collapse to
+/// one ("、。" / "。、" / "、、" all become "、"), and a "、" or "。" at
+/// the start of the text or right after a newline is dropped.
+fn normalize_japanese_punctuation(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1).copied();
+        match c {
+            '。' => {
+                let sentence_final =
+                    matches!(next, None | Some('\n' | '」' | '）' | ')' | '】' | '〕'));
+                if sentence_final {
+                    // "、。" at a sentence end is just "。".
+                    if out.ends_with('、') {
+                        out.pop();
+                    }
+                    // Drop a stray "。" opening the text or a line.
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('。');
+                    }
+                } else if matches!(next, Some('？' | '！' | '?' | '!')) {
+                    // "ですか。？" is just "ですか？".
+                } else if !out.is_empty() && !out.ends_with(['\n', '、']) {
+                    out.push('、');
+                }
+            }
+            '、' => {
+                // Collapse runs, and drop a comma that opens the text or
+                // a line, or sits right before a sentence end.
+                let before_end = matches!(
+                    next,
+                    None | Some('\n' | '。' | '？' | '！' | '?' | '!' | '」' | '）' | ')')
+                );
+                if !before_end && !out.is_empty() && !out.ends_with(['\n', '、']) {
+                    out.push('、');
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Removes filler words anywhere in the text, not only at the start or
@@ -1668,6 +1708,34 @@ mod tests {
             apply_japanese_rules("あーあ、失敗した"),
             "あーあ、失敗した。"
         );
+    }
+
+    #[test]
+    fn mid_sentence_periods_become_commas() {
+        for (input, expected) in [
+            (
+                "今日は晴れです。明日も晴れます",
+                "今日は晴れです、明日も晴れます。",
+            ),
+            ("途中で、。入る", "途中で、入る。"),
+            ("途中で。、入る", "途中で、入る。"),
+            ("途中で、、入る", "途中で、入る。"),
+            (
+                "これは何ですか。次はどうしますか",
+                "これは何ですか、次はどうしますか？",
+            ),
+            ("最後は句点です。", "最後は句点です。"),
+            ("最後は読点と句点です、。", "最後は読点と句点です。"),
+            (
+                "疑問符は残る？次も残る！終わり",
+                "疑問符は残る？次も残る！終わり。",
+            ),
+            ("改行の前です。\n次の行です", "改行の前です。\n次の行です。"),
+            ("改行の後です\n。次の行です", "改行の後です\n次の行です。"),
+            ("「行く。」と言った", "「行く。」と言った。"),
+        ] {
+            assert_eq!(apply_japanese_rules(input), expected, "{input}");
+        }
     }
 
     #[test]
