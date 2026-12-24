@@ -207,6 +207,10 @@ fn apply_japanese_rules(text: &str) -> String {
         result = result.replace(katakana, latin);
     }
 
+    // Full-width Latin letters/digits become half-width ("ＵＸ" -> "UX"),
+    // and dotted initials collapse ("A. A. I." -> "AI").
+    result = normalize_latin(&result);
+
     // Filler words, including mid-sentence ones ("をえっと編集したい").
     result = remove_japanese_fillers(&result);
 
@@ -306,6 +310,52 @@ fn normalize_japanese_punctuation(text: &str) -> String {
     out
 }
 
+/// Full-width Latin letters and digits become half-width, and a run of
+/// dotted single letters collapses into one word: the ASR writes "AI" as
+/// "A. A. I." when it is spelled out. A lone initial ("A. さん") and
+/// decimals ("1.5") are left alone.
+fn normalize_latin(text: &str) -> String {
+    let half: String = text
+        .chars()
+        .map(|c| match c {
+            'Ａ'..='Ｚ' => char::from_u32(c as u32 - 'Ａ' as u32 + 'A' as u32).unwrap(),
+            'ａ'..='ｚ' => char::from_u32(c as u32 - 'ａ' as u32 + 'a' as u32).unwrap(),
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
+            _ => c,
+        })
+        .collect();
+    let chars: Vec<char> = half.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        // Collect "X. " / "X." units starting here.
+        let mut letters = Vec::new();
+        let mut j = i;
+        while j + 1 < chars.len()
+            && chars[j].is_ascii_alphabetic()
+            && chars[j + 1] == '.'
+            && (j == 0 || !chars[j - 1].is_ascii_alphanumeric())
+        {
+            letters.push(chars[j]);
+            j += 2;
+            if j < chars.len() && chars[j] == ' ' {
+                j += 1;
+            }
+        }
+        if letters.len() >= 2 {
+            // The ASR sometimes doubles the first letter ("A. A. I."
+            // for "AI"); drop adjacent duplicates in the run.
+            letters.dedup();
+            out.extend(letters);
+            i = j;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Removes filler words anywhere in the text, not only at the start or
 /// after punctuation. Words that can carry meaning are only removed in
 /// their filler shape: "なんか" and "まあ" need a following "、" (so
@@ -313,7 +363,11 @@ fn normalize_japanese_punctuation(text: &str) -> String {
 /// removed at the start or after punctuation.
 fn remove_japanese_fillers(text: &str) -> String {
     // Longest first so "なんていうのかな" wins over shorter matches.
-    const ANYWHERE: [&str; 9] = [
+    const ANYWHERE: [&str; 13] = [
+        "なんて言ったらいいんだろう",
+        "なんて言ったらいいか",
+        "どう言ったらいいんだろう",
+        "なんて言うんだろう",
         "なんていうのかな",
         "なんていうか",
         "えーと",
