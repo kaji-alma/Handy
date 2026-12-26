@@ -176,7 +176,9 @@ fn is_blank_transcription(transcription: &str) -> bool {
 /// Instant, on-device, and predictable: filler removal, spoken punctuation,
 /// proper-noun spelling, and sentence-final punctuation.
 fn apply_japanese_rules(text: &str) -> String {
-    let mut result = text.trim().to_string();
+    // The ASR sometimes separates every Japanese character with a space
+    // when the speaker enunciates slowly ("ゼ ロ ハ チ の ...").
+    let mut result = remove_spaces_between_japanese(text.trim());
 
     // Spoken punctuation commands.
     for (spoken, symbol) in [
@@ -262,6 +264,47 @@ fn apply_japanese_rules(text: &str) -> String {
     }
 
     result
+}
+
+fn is_japanese_char(c: char) -> bool {
+    matches!(c,
+        '\u{3001}'..='\u{303F}' // Japanese punctuation (、。「」 etc.)
+        | '\u{3040}'..='\u{309F}' // Hiragana
+        | '\u{30A0}'..='\u{30FF}' // Katakana, including ー and ・
+        | '\u{3400}'..='\u{4DBF}' // Kanji extension A
+        | '\u{4E00}'..='\u{9FFF}' // Kanji
+        | '\u{F900}'..='\u{FAFF}' // Kanji compatibility ideographs
+        | '\u{FF01}'..='\u{FF0F}' // Full-width punctuation (！＂＃ etc.)
+        | '\u{FF1A}'..='\u{FF20}' // Full-width punctuation (：；＜ etc.)
+        | '\u{FF3B}'..='\u{FF40}' // Full-width brackets
+        | '\u{FF5B}'..='\u{FF65}' // Full-width brackets and half-width punctuation
+    )
+}
+
+/// Removes spaces between two Japanese characters, including full-width
+/// spaces. Spaces next to Latin letters or digits stay, so "AI は" and
+/// "hello world" keep their spacing.
+fn remove_spaces_between_japanese(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ' ' || c == '\u{3000}' {
+            let prev = out.chars().last();
+            let next = chars[i..]
+                .iter()
+                .copied()
+                .find(|&ch| ch != ' ' && ch != '\u{3000}');
+            if prev.is_some_and(is_japanese_char) && next.is_some_and(is_japanese_char) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Turns mid-sentence "。" into "、", keeping only a sentence-final
@@ -1737,6 +1780,19 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    #[test]
+    fn spaces_between_japanese_characters_are_removed() {
+        assert_eq!(
+            apply_japanese_rules("ゼロ ハ チ の むし ム シ メ ガ ネ は 要 ら な い か な 。"),
+            "ゼロハチのむしムシメガネは要らないかな？"
+        );
+        assert_eq!(apply_japanese_rules("AI は　便 利 だ"), "AI は便利だ。");
+        assert_eq!(
+            apply_japanese_rules("hello world は 挨 拶"),
+            "hello world は挨拶。"
+        );
     }
 
     #[test]
